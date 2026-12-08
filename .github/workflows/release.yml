@@ -1,0 +1,48 @@
+# Push a tag vX.Y.Z (matching the VERSION file) to build TaskbarPlayer.exe and publish it as a release.
+# Installed copies with "Automatic updates" on pick it up within a few hours.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: Check tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          v="$(tr -d '\r\n ' < VERSION)"
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match VERSION ($v)"; exit 1
+          fi
+
+      - name: Build
+        shell: msys2 {0}
+        run: cmd //c build.bat
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TaskbarPlayer
+          path: build/TaskbarPlayer.exe
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" build/TaskbarPlayer.exe --title "TaskbarPlayer ${GITHUB_REF_NAME#v}" --generate-notes

@@ -9,7 +9,10 @@ A tiny media player that lives **inside the Windows 11 taskbar**, on its free le
 - **Previous / play-pause / next** buttons.
 - **Scroll wheel** over it changes the system volume.
 - **Click the title or the art** to bring the source app to the front.
-- **Right-click** for *Start with Windows* and *Exit*.
+- **Right-click** for *Start with Windows*, *Automatic updates*, *Check for updates now* and *Exit*.
+- **Updates itself**: every few hours it checks this repository's latest release and, when it is newer,
+  downloads `TaskbarPlayer.exe` (HTTPS, only from this repo's releases, SHA-256 checked against GitHub's
+  digest), swaps it in and restarts. Can be turned off in the menu.
 - A small music-note placeholder when nothing is playing.
 - Follows the light/dark taskbar theme and the display's DPI, steps past the Widgets button, moves
   after the task buttons on a left-aligned taskbar, and comes back by itself when Explorer restarts.
@@ -24,6 +27,13 @@ build.bat
 ```
 
 The exe is `build\TaskbarPlayer.exe`. Run it; there is no installer.
+
+## Releasing an update
+
+1. Bump the version in `VERSION` (e.g. `1.2.0`) and commit.
+2. Tag and push: `git tag v1.2.0 && git push origin main v1.2.0`.
+
+The `release` GitHub Action builds the exe and publishes the release; running copies update themselves.
 
 ## How it works
 

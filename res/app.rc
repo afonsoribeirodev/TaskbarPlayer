@@ -1,10 +1,11 @@
 #include <winuser.h>
+#include "version.h"
 
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
 
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION APP_VERSION_RC
+PRODUCTVERSION APP_VERSION_RC
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -12,8 +13,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "TaskbarPlayer - media controls in the taskbar"
       VALUE "ProductName", "TaskbarPlayer"
-      VALUE "FileVersion", "1.0.0"
-      VALUE "ProductVersion", "1.0.0"
+      VALUE "FileVersion", APP_VERSION
+      VALUE "ProductVersion", APP_VERSION
       VALUE "OriginalFilename", "TaskbarPlayer.exe"
     END
   END

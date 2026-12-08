@@ -39,6 +39,8 @@ using std::min;
 #include <uiautomation.h>
 #include <winstring.h>
 
+#include "update.h"
+
 #include <cstdarg>
 #include <cstdio>
 #include <atomic>
@@ -813,17 +815,6 @@ bool CreateStrip(HWND bar) {
     g_strip = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE, kStripClass, L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1,
                               1, bar, nullptr, g_inst, nullptr);
     if (!g_strip) return false;
-    g_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0,
-                            0, g_strip, nullptr, g_inst, nullptr);
-    if (g_tip) {
-        TOOLINFOW ti{sizeof(ti)};
-        ti.uFlags = TTF_SUBCLASS;
-        ti.hwnd = g_strip;
-        ti.uId = 1;
-        ti.lpszText = (LPWSTR)L"";
-        SendMessageW(g_tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
-        SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, 400);
-    }
     g_dirty = true;
     g_lastX = INT_MIN;
     return true;
@@ -1014,12 +1005,17 @@ void SetAutostart(bool on) {
 }
 
 void ShowMenu() {
-    enum { IdAutostart = 1, IdOpen, IdExit };
+    enum { IdAutostart = 1, IdOpen, IdAutoUpdate, IdCheckUpdate, IdExit };
     HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"TaskbarPlayer " APP_VERSION_W);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     if (g_media.has && !g_media.aumid.empty())
         AppendMenuW(m, MF_STRING, IdOpen, g_portuguese ? L"Abrir a aplicação" : L"Open the app");
     AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), IdAutostart,
                 g_portuguese ? L"Iniciar com o Windows" : L"Start with Windows");
+    AppendMenuW(m, MF_STRING | (update::AutoEnabled() ? MF_CHECKED : 0), IdAutoUpdate,
+                g_portuguese ? L"Atualizações automáticas" : L"Automatic updates");
+    AppendMenuW(m, MF_STRING, IdCheckUpdate, g_portuguese ? L"Procurar atualizações agora" : L"Check for updates now");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IdExit, g_portuguese ? L"Sair" : L"Exit");
     POINT pt;
@@ -1030,6 +1026,8 @@ void ShowMenu() {
     DestroyMenu(m);
     if (cmd == IdAutostart) SetAutostart(!AutostartEnabled());
     else if (cmd == IdOpen) ActivateSource();
+    else if (cmd == IdAutoUpdate) update::SetAutoEnabled(!update::AutoEnabled());
+    else if (cmd == IdCheckUpdate) update::CheckNow();
     else if (cmd == IdExit) PostMessageW(g_host, WM_CLOSE, 0, 0);
 }
 
@@ -1163,9 +1161,18 @@ LRESULT CALLBACK HostProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
-    HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\TaskbarPlayer.SingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
+    // Started by an update: the previous version is still closing, so wait for it to let go.
+    bool updated = cmdLine && wcsstr(cmdLine, L"--updated");
+    HANDLE single = nullptr;
+    for (int i = 0;; i++) {
+        single = CreateMutexW(nullptr, TRUE, L"Local\\TaskbarPlayer.SingleInstance");
+        if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+        CloseHandle(single);
+        if (!updated || i >= 50) return 0;
+        Sleep(200);
+    }
+    update::CleanupOldExe();
     g_inst = inst;
     g_portuguese = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_PORTUGUESE;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1198,6 +1205,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     CloseHandle(CreateThread(nullptr, 0, LayoutThread, nullptr, 0, nullptr));
     // Cheap safety pass (z-order, taskbar moved/resized, explorer restart missed).
     SetTimer(g_host, kTimerCheck, 2000, nullptr);
+    update::Start(g_host, g_portuguese);
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {

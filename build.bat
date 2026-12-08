@@ -15,11 +15,22 @@ if errorlevel 1 (
   exit /b 1
 )
 
+rem The version lives in one place: the VERSION file (x.y.z). Releases are tagged vx.y.z.
+set /p VER=<VERSION
+set "VERC=%VER:.=,%"
 if not exist build mkdir build
-windres -i res\app.rc -o build\app.o --include-dir=res || exit /b 1
-g++ -std=c++17 -O2 -Wall -municode -mwindows -static -static-libgcc -static-libstdc++ ^
-  src\main.cpp build\app.o -o build\TaskbarPlayer.exe ^
+> build\version.h (
+  echo #pragma once
+  echo #define APP_VERSION "%VER%"
+  echo #define APP_VERSION_RC %VERC%,0
+)
+
+if exist build\TaskbarPlayer.exe del build\TaskbarPlayer.exe || exit /b 1
+windres -i res\app.rc -o build\app.o --include-dir=res --include-dir=build || exit /b 1
+g++ -std=c++17 -O2 -Wall -municode -mwindows -static -static-libgcc -static-libstdc++ -Ibuild ^
+  src\main.cpp src\update.cpp build\app.o -o build\TaskbarPlayer.exe ^
   -lgdiplus -lruntimeobject -lshcore -lcomctl32 -lshell32 -lole32 -loleaut32 -luuid ^
-  -luser32 -lgdi32 -ladvapi32 || exit /b 1
+  -lwinhttp -lbcrypt -luser32 -lgdi32 -ladvapi32 2>&1 | findstr /v /c:"multiple non-default manifests"
+if not exist build\TaskbarPlayer.exe exit /b 1
 strip build\TaskbarPlayer.exe
-echo Built build\TaskbarPlayer.exe
+echo Built build\TaskbarPlayer.exe %VER%
