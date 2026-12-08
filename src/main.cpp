@@ -24,6 +24,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <cwctype>
 namespace Gdiplus {
 using std::max;
 using std::min;
@@ -348,12 +349,52 @@ std::shared_ptr<Gdiplus::Bitmap> LoadThumbnail(IMediaProperties* mp) {
     return result;
 }
 
+struct IVectorViewRaw : IInspectable {  // IVectorView<T> for any interface T
+    ABI_METHOD(GetAt, UINT32, void**);
+    ABI_METHOD(get_Size, UINT32*);
+};
+
+// Apps whose sessions are music players: preferred over e.g. an Electron app that registered a session.
+bool IsMusicApp(std::wstring aumid) {
+    std::transform(aumid.begin(), aumid.end(), aumid.begin(), ::towlower);
+    for (const wchar_t* k : {L"tidal", L"spotify", L"music", L"deezer", L"qobuz", L"soundcloud", L"vlc", L"foobar",
+                             L"winamp", L"aimp", L"musicbee", L"plexamp", L"zune"})
+        if (aumid.find(k) != std::wstring::npos) return true;
+    return false;
+}
+
+// One session as read on a refresh.
+struct SessionInfo {
+    ISession* s = nullptr;  // not owned
+    std::wstring aumid, title, artist, album;
+    int status = 0;
+    IMediaProperties* mp = nullptr;  // owned
+    int score = -1;
+};
+
+// Which session to show: the one playing; else one with music metadata (e.g. TIDAL paused) rather than
+// whatever Windows made "current" last (a browser or Electron window that registered a session).
+int Score(const SessionInfo& i, bool isCurrent, bool wasSelected) {
+    if (i.status == 0 || (i.title.empty() && i.artist.empty())) return -1;  // closed / empty
+    int score = i.status == 4 ? 1000 : i.status == 5 ? 100 : 10;
+    if (!i.artist.empty()) score += 50;
+    if (IsMusicApp(i.aumid)) score += 30;
+    if (isCurrent) score += 5;
+    if (wasSelected) score += 3;  // no flip-flopping between equals
+    return score;
+}
+
 DWORD WINAPI MediaThread(LPVOID) {
     RoInitialize(RO_INIT_MULTITHREADED);
     ISessionManagerStatics* statics = nullptr;
     ISessionManager* mgr = nullptr;
-    ISession* session = nullptr;
-    INT64 tokCurrent = 0, tokSessions = 0, tokProps = 0, tokPlayback = 0;
+    INT64 tokCurrent = 0, tokSessions = 0;
+    struct Tracked {
+        ISession* s;
+        INT64 tokProps, tokPlayback;
+    };
+    std::vector<Tracked> tracked;  // every session, subscribed to its state / track events
+    ISession* selected = nullptr;  // the one shown (owned)
     std::wstring artKey;
     std::shared_ptr<Gdiplus::Bitmap> art;
 
@@ -365,7 +406,7 @@ DWORD WINAPI MediaThread(LPVOID) {
 
     for (;;) {
         // Event driven; the timeout is only a safety net for apps whose events go missing.
-        PumpWait(g_mediaWake, session ? 5000 : 15000);
+        PumpWait(g_mediaWake, selected ? 5000 : 15000);
         PumpWait(nullptr, 40);  // let bursts of events (title, then art, then state) settle into one refresh
 
         if (!mgr && statics) {
@@ -373,8 +414,8 @@ DWORD WINAPI MediaThread(LPVOID) {
             if (SUCCEEDED(statics->RequestAsync(&op)) && SUCCEEDED(Await(op, &mgr)) && mgr) {
                 auto* h1 = new WakeHandler(IID_CurrentSessionChangedHandler, g_mediaWake);
                 auto* h2 = new WakeHandler(IID_SessionsChangedHandler, g_mediaWake);
-                DebugLog("add cur %08lx", (unsigned long)mgr->add_CurrentSessionChanged(h1, &tokCurrent));
-                DebugLog("add sessions %08lx", (unsigned long)mgr->add_SessionsChanged(h2, &tokSessions));
+                mgr->add_CurrentSessionChanged(h1, &tokCurrent);
+                mgr->add_SessionsChanged(h2, &tokSessions);
                 h1->Release();
                 h2->Release();
             }
@@ -382,45 +423,102 @@ DWORD WINAPI MediaThread(LPVOID) {
         }
         if (!mgr) continue;
 
+        // A button press goes to the session that was on screen when it was pressed.
+        int cmd = g_command.exchange(CmdNone);
+        if (selected && cmd != CmdNone) {
+            IInspectable* op = nullptr;
+            if (cmd == CmdPrev) selected->TrySkipPreviousAsync(&op);
+            else if (cmd == CmdNext) selected->TrySkipNextAsync(&op);
+            else if (cmd == CmdToggle) selected->TryTogglePlayPauseAsync(&op);
+            SafeRelease(op);  // fire and forget: the state events report the outcome
+        }
+
+        // All sessions now.
+        std::vector<ISession*> sessions;
+        IInspectable* list = nullptr;
+        if (SUCCEEDED(mgr->GetSessions(&list)) && list) {
+            auto* v = reinterpret_cast<IVectorViewRaw*>(list);
+            UINT32 n = 0;
+            v->get_Size(&n);
+            for (UINT32 i = 0; i < n && i < 64; i++) {
+                ISession* s = nullptr;
+                if (SUCCEEDED(v->GetAt(i, (void**)&s)) && s) sessions.push_back(s);
+            }
+            list->Release();
+        }
+
+        // Keep exactly those subscribed.
+        for (size_t i = 0; i < tracked.size();) {
+            bool alive = false;
+            for (ISession* s : sessions) alive = alive || SameObject(s, tracked[i].s);
+            if (alive) {
+                i++;
+                continue;
+            }
+            tracked[i].s->remove_MediaPropertiesChanged(tracked[i].tokProps);
+            tracked[i].s->remove_PlaybackInfoChanged(tracked[i].tokPlayback);
+            tracked[i].s->Release();
+            tracked.erase(tracked.begin() + i);
+        }
+        for (ISession* s : sessions) {
+            bool known = false;
+            for (auto& t : tracked) known = known || SameObject(s, t.s);
+            if (known) continue;
+            Tracked t{s, 0, 0};
+            s->AddRef();
+            auto* h1 = new WakeHandler(IID_MediaPropsChangedHandler, g_mediaWake);
+            auto* h2 = new WakeHandler(IID_PlaybackChangedHandler, g_mediaWake);
+            s->add_MediaPropertiesChanged(h1, &t.tokProps);
+            s->add_PlaybackInfoChanged(h2, &t.tokPlayback);
+            h1->Release();
+            h2->Release();
+            tracked.push_back(t);
+        }
+
+        // Read each one and pick.
         ISession* cur = nullptr;
         mgr->GetCurrentSession(&cur);
-        if (!SameObject(cur, session)) {
-            if (session) {
-                session->remove_MediaPropertiesChanged(tokProps);
-                session->remove_PlaybackInfoChanged(tokPlayback);
-                session->Release();
+        std::vector<SessionInfo> infos;
+        int best = -1;
+        for (ISession* s : sessions) {
+            SessionInfo i;
+            i.s = s;
+            HSTRING h = nullptr;
+            if (SUCCEEDED(s->get_SourceAppUserModelId(&h))) i.aumid = FromHString(h);
+            IPlaybackInfo* pi = nullptr;
+            if (SUCCEEDED(s->GetPlaybackInfo(&pi)) && pi) {
+                pi->get_PlaybackStatus(&i.status);
+                pi->Release();
             }
-            session = cur;
-            if (session) {
-                auto* h1 = new WakeHandler(IID_MediaPropsChangedHandler, g_mediaWake);
-                auto* h2 = new WakeHandler(IID_PlaybackChangedHandler, g_mediaWake);
-                DebugLog("add props %08lx", (unsigned long)session->add_MediaPropertiesChanged(h1, &tokProps));
-                DebugLog("add playback %08lx", (unsigned long)session->add_PlaybackInfoChanged(h2, &tokPlayback));
-                h1->Release();
-                h2->Release();
-            }
-        } else {
-            SafeRelease(cur);
-        }
-
-        if (session) {
-            int cmd = g_command.exchange(CmdNone);
             IInspectable* op = nullptr;
-            if (cmd == CmdPrev) session->TrySkipPreviousAsync(&op);
-            else if (cmd == CmdNext) session->TrySkipNextAsync(&op);
-            else if (cmd == CmdToggle) session->TryTogglePlayPauseAsync(&op);
-            SafeRelease(op);  // fire and forget: the state events report the outcome
-        } else {
-            g_command = CmdNone;
+            if (i.status != 0 && SUCCEEDED(s->TryGetMediaPropertiesAsync(&op)) && SUCCEEDED(Await(op, &i.mp)) && i.mp) {
+                std::wstring albumArtist;
+                if (SUCCEEDED(i.mp->get_Title(&h))) i.title = FromHString(h);
+                if (SUCCEEDED(i.mp->get_Artist(&h))) i.artist = FromHString(h);
+                if (SUCCEEDED(i.mp->get_AlbumArtist(&h))) albumArtist = FromHString(h);
+                if (SUCCEEDED(i.mp->get_AlbumTitle(&h))) i.album = FromHString(h);
+                if (i.artist.empty()) i.artist = albumArtist;
+            }
+            SafeRelease(op);
+            i.score = Score(i, SameObject(s, cur), SameObject(s, selected));
+            DebugLog("session %ls status=%d artist=%d score=%d", i.aumid.c_str(), i.status, (int)!i.artist.empty(), i.score);
+            infos.push_back(i);
+            if (i.score >= 0 && (best < 0 || i.score > infos[best].score)) best = (int)infos.size() - 1;
         }
+        SafeRelease(cur);
 
         MediaState st;
-        if (session) {
-            HSTRING h = nullptr;
-            if (SUCCEEDED(session->get_SourceAppUserModelId(&h))) st.aumid = FromHString(h);
+        SafeRelease(selected);
+        if (best >= 0) {
+            SessionInfo& i = infos[best];
+            selected = i.s;
+            selected->AddRef();
+            st.aumid = i.aumid;
+            st.title = i.title;
+            st.artist = i.artist;
+            st.status = i.status;
             IPlaybackInfo* pi = nullptr;
-            if (SUCCEEDED(session->GetPlaybackInfo(&pi)) && pi) {
-                pi->get_PlaybackStatus(&st.status);
+            if (SUCCEEDED(selected->GetPlaybackInfo(&pi)) && pi) {
                 IMediaControls* c = nullptr;
                 if (SUCCEEDED(pi->get_Controls(&c)) && c) {
                     boolean b = 0;
@@ -435,39 +533,28 @@ DWORD WINAPI MediaThread(LPVOID) {
                 }
                 pi->Release();
             }
-            IInspectable* op = nullptr;
-            IMediaProperties* mp = nullptr;
-            if (SUCCEEDED(session->TryGetMediaPropertiesAsync(&op)) && SUCCEEDED(Await(op, &mp)) && mp) {
-                std::wstring album, albumArtist;
-                if (SUCCEEDED(mp->get_Title(&h))) st.title = FromHString(h);
-                if (SUCCEEDED(mp->get_Artist(&h))) st.artist = FromHString(h);
-                if (SUCCEEDED(mp->get_AlbumArtist(&h))) albumArtist = FromHString(h);
-                if (SUCCEEDED(mp->get_AlbumTitle(&h))) album = FromHString(h);
-                if (st.artist.empty()) st.artist = albumArtist;
-                std::wstring key = st.aumid + L"\n" + st.title + L"\n" + st.artist + L"\n" + album;
-                if (key != artKey) {
-                    art = LoadThumbnail(mp);
-                    // No art yet (apps often send it a moment after the title): try again next refresh.
-                    artKey = art ? key : std::wstring();
-                }
-                mp->Release();
+            std::wstring key = i.aumid + L"\n" + i.title + L"\n" + i.artist + L"\n" + i.album;
+            if (key != artKey) {
+                art = i.mp ? LoadThumbnail(i.mp) : nullptr;
+                // No art yet (apps often send it a moment after the title): try again next refresh.
+                artKey = art ? key : std::wstring();
             }
-            SafeRelease(op);
             st.art = art;
-            st.has = st.status != 0 && !(st.title.empty() && st.artist.empty());
-        }
-        if (!st.has) {
+            st.has = true;
+        } else {
             art.reset();
             artKey.clear();
-            st = MediaState{};
         }
+        for (auto& i : infos) SafeRelease(i.mp);
+        for (ISession* s : sessions) s->Release();
+
         bool changed;
         {
             std::lock_guard<std::mutex> lock(g_mediaLock);
             changed = !(g_published == st);
             if (changed) g_published = st;
         }
-        DebugLog("refresh status=%d changed=%d", st.status, (int)changed);
+        DebugLog("refresh pick=%ls status=%d changed=%d", st.aumid.c_str(), st.status, (int)changed);
         if (changed) PostMessageW(g_host, WM_APP_MEDIA, 0, 0);
     }
 }
