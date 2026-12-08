@@ -32,6 +32,9 @@ constexpr wchar_t kLatestPath[] = L"/repos/afonsoribeirodev/TaskbarPlayer/releas
 constexpr char kAssetPrefix[] = "https://github.com/afonsoribeirodev/TaskbarPlayer/releases/download/";
 constexpr char kAssetName[] = "TaskbarPlayer.exe";
 constexpr wchar_t kSettingsKey[] = L"Software\\TaskbarPlayer";
+// Written by the installer (installer/TaskbarPlayer.iss AppId + "_is1").
+constexpr wchar_t kUninstallKey[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{6F2B8C1E-4D3A-4E7B-9A51-7C2D0E9B4F13}_is1";
 constexpr DWORD kFirstCheckMs = 45 * 1000;
 constexpr DWORD kIntervalMs = 6 * 60 * 60 * 1000;
 constexpr size_t kMaxExe = 16 * 1024 * 1024;
@@ -235,6 +238,13 @@ Result Check(std::string& latestTag) {
         return Result::Failed;
     }
     if (!Install(exe)) return Result::Failed;
+    // Installed with the setup: keep the version shown in Settings > Apps in step.
+    std::wstring ver = Widen(latestTag[0] == 'v' ? latestTag.substr(1) : latestTag);
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kUninstallKey, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+        RegSetValueExW(k, L"DisplayVersion", 0, REG_SZ, (const BYTE*)ver.c_str(), (DWORD)((ver.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(k);
+    }
     return Result::Installed;
 }
 

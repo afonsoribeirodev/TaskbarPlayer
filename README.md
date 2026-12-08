@@ -18,6 +18,13 @@ A tiny media player that lives **inside the Windows 11 taskbar**, on its free le
   after the task buttons on a left-aligned taskbar, and comes back by itself when Explorer restarts.
 - Event-driven (no fast polling), about 30 MB of memory, single ~350 KB exe with no dependencies.
 
+## Install
+
+Download **`TaskbarPlayer-Setup.exe`** from the [latest release](https://github.com/afonsoribeirodev/TaskbarPlayer/releases/latest)
+and run it. It installs for your user only (no admin prompt) into `%LOCALAPPDATA%\Programs\TaskbarPlayer`,
+adds a Start menu entry and an entry in *Settings › Apps* to uninstall, and can start it with Windows.
+Prefer no installer? `TaskbarPlayer.exe` from the same release runs from any folder.
+
 ## Build
 
 Needs MinGW-w64 g++ (e.g. `winget install BrechtSanders.WinLibs.POSIX.UCRT`). Then:
@@ -26,7 +33,8 @@ Needs MinGW-w64 g++ (e.g. `winget install BrechtSanders.WinLibs.POSIX.UCRT`). Th
 build.bat
 ```
 
-The exe is `build\TaskbarPlayer.exe`. Run it; there is no installer.
+Output: `build\TaskbarPlayer.exe`, and `build\TaskbarPlayer-Setup.exe` when
+[Inno Setup 6](https://jrsoftware.org/isinfo.php) is installed. The icon is drawn by `tools/make_icon.py`.
 
 ## Releasing an update
 

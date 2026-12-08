@@ -34,3 +34,15 @@ g++ -std=c++17 -O2 -Wall -municode -mwindows -static -static-libgcc -static-libs
 if not exist build\TaskbarPlayer.exe exit /b 1
 strip build\TaskbarPlayer.exe
 echo Built build\TaskbarPlayer.exe %VER%
+
+rem Installer, when Inno Setup 6 is available (winget install JRSoftware.InnoSetup).
+set "ISCC="
+for %%P in ("%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" "%ProgramFiles%\Inno Setup 6\ISCC.exe") do (
+  if not defined ISCC if exist "%%~P" set "ISCC=%%~P"
+)
+if not defined ISCC (
+  echo Inno Setup not found: installer skipped.
+  exit /b 0
+)
+"%ISCC%" /Q /DAppVersion=%VER% installer\TaskbarPlayer.iss || exit /b 1
+echo Built build\TaskbarPlayer-Setup.exe %VER%
