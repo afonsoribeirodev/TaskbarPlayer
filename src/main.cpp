@@ -29,6 +29,7 @@ namespace Gdiplus {
 using std::max;
 using std::min;
 }
+#include <appmodel.h>
 #include <commctrl.h>
 #include <gdiplus.h>
 #include <inspectable.h>
@@ -995,19 +996,33 @@ struct FindCtx {
     HWND found = nullptr;
 };
 
-std::wstring ExeStem(DWORD pid) {
-    std::wstring r;
+// Does process `pid` belong to the app `aumid`? Many apps do not set the id on their window, so ask the process.
+bool ProcessIsApp(DWORD pid, const std::wstring& aumid) {
     HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!p) return r;
-    wchar_t buf[MAX_PATH];
-    DWORD n = MAX_PATH;
-    if (QueryFullProcessImageNameW(p, 0, buf, &n)) {
-        r.assign(buf, n);
-        size_t slash = r.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) r = r.substr(slash + 1);
+    if (!p) return false;
+    bool match = false;
+    // Store apps ("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"): the part before '!' is the package family.
+    size_t bang = aumid.find(L'!');
+    if (bang != std::wstring::npos) {
+        wchar_t family[128];  // PACKAGE_FAMILY_NAME_MAX_LENGTH is 64
+        UINT32 n = 128;
+        match = GetPackageFamilyName(p, &n, family) == ERROR_SUCCESS &&
+                _wcsicmp(family, aumid.substr(0, bang).c_str()) == 0;
+    } else {
+        wchar_t buf[MAX_PATH];
+        DWORD n = MAX_PATH;
+        if (QueryFullProcessImageNameW(p, 0, buf, &n)) {
+            std::wstring exe(buf, n);
+            exe = exe.substr(exe.find_last_of(L"\\/") + 1);
+            std::wstring stem = exe.substr(0, exe.find_last_of(L'.'));
+            // "Spotify.exe", "Chrome" (chrome.exe), "com.squirrel.TIDAL.TIDAL" (TIDAL.exe)
+            std::wstring id = aumid;
+            if (_wcsnicmp(id.c_str(), L"com.squirrel.", 13) == 0) id = id.substr(id.find_last_of(L'.') + 1);
+            match = _wcsicmp(exe.c_str(), id.c_str()) == 0 || _wcsicmp(stem.c_str(), id.c_str()) == 0;
+        }
     }
     CloseHandle(p);
-    return r;
+    return match;
 }
 
 BOOL CALLBACK FindAppWindow(HWND w, LPARAM lp) {
@@ -1027,12 +1042,10 @@ BOOL CALLBACK FindAppWindow(HWND w, LPARAM lp) {
         ps->Release();
         if (ctx->found) return FALSE;
     }
-    // 2) the process name: "Spotify.exe", "chrome.exe" for "Chrome", "msedge.exe" for "MSEdge"
+    // 2) the process behind it
     DWORD pid = 0;
     GetWindowThreadProcessId(w, &pid);
-    std::wstring exe = ExeStem(pid);
-    std::wstring stem = exe.size() > 4 ? exe.substr(0, exe.size() - 4) : exe;
-    if (!exe.empty() && (_wcsicmp(exe.c_str(), ctx->aumid.c_str()) == 0 || _wcsicmp(stem.c_str(), ctx->aumid.c_str()) == 0)) {
+    if (ProcessIsApp(pid, ctx->aumid)) {
         ctx->found = w;
         return FALSE;
     }
@@ -1042,16 +1055,18 @@ BOOL CALLBACK FindAppWindow(HWND w, LPARAM lp) {
 DWORD WINAPI ActivateThread(LPVOID p) {
     std::unique_ptr<std::wstring> aumid((std::wstring*)p);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    DWORD start = GetTickCount();
     FindCtx ctx;
     ctx.aumid = *aumid;
     EnumWindows(FindAppWindow, (LPARAM)&ctx);
     if (ctx.found) {
-        if (IsIconic(ctx.found)) ShowWindow(ctx.found, SW_RESTORE);
+        if (IsIconic(ctx.found)) ShowWindowAsync(ctx.found, SW_RESTORE);
         SetForegroundWindow(ctx.found);
     } else {
         std::wstring target = L"shell:AppsFolder\\" + *aumid;
         ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
+    DebugLog("activate %ls window=%p %lums", aumid->c_str(), (void*)ctx.found, GetTickCount() - start);
     CoUninitialize();
     return 0;
 }
