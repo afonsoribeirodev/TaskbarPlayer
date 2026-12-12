@@ -24,6 +24,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <cmath>
 #include <cwctype>
 namespace Gdiplus {
 using std::max;
@@ -770,15 +771,24 @@ const wchar_t* IconFont() {
     return face.c_str();
 }
 
+// Centres the glyph's visible shape, not its line box: the icon font's line box sits a pixel or two high.
 void DrawGlyph(Gdiplus::Graphics& g, wchar_t glyph, const RECT& r, float px, const Gdiplus::Color& c) {
     Gdiplus::FontFamily fam(IconFont());
-    Gdiplus::Font font(&fam, px, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-    Gdiplus::StringFormat sf;
-    sf.SetAlignment(Gdiplus::StringAlignmentCenter);
-    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    Gdiplus::GraphicsPath path;
+    path.AddString(&glyph, 1, &fam, Gdiplus::FontStyleRegular, px, Gdiplus::PointF(0, 0),
+                   Gdiplus::StringFormat::GenericTypographic());
+    Gdiplus::RectF box;
+    if (path.GetBounds(&box) != Gdiplus::Ok || box.Width <= 0) return;
+    Gdiplus::Matrix move;
+    float left = std::floor((r.left + r.right - box.Width) / 2 + 0.5f);  // whole pixel: crisp pause bars
+    move.Translate(left - box.X, (r.top + r.bottom - box.Height) / 2 - box.Y);
+    path.Transform(&move);
+    Gdiplus::GraphicsState state = g.Save();
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
     Gdiplus::SolidBrush b(c);
-    wchar_t s[2] = {glyph, 0};
-    g.DrawString(s, 1, &font, ToRectF(r), &sf, &b);
+    g.FillPath(&b, &path);
+    g.Restore(state);
 }
 
 void PaintStrip() {
