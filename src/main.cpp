@@ -989,7 +989,7 @@ void SendCommand(Command c) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Bring the app that owns the session to the front.
+// Bring the app that owns the session to the front, or minimize it when it is already there.
 
 struct FindCtx {
     std::wstring aumid;
@@ -1052,28 +1052,39 @@ BOOL CALLBACK FindAppWindow(HWND w, LPARAM lp) {
     return TRUE;
 }
 
+struct ActivateRequest {
+    std::wstring aumid;
+    HWND foreground;  // window in front when the mouse went down
+};
+HWND g_foregroundAtPress;
+
 DWORD WINAPI ActivateThread(LPVOID p) {
-    std::unique_ptr<std::wstring> aumid((std::wstring*)p);
+    std::unique_ptr<ActivateRequest> req((ActivateRequest*)p);
+    const std::wstring& aumid = req->aumid;
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     DWORD start = GetTickCount();
     FindCtx ctx;
-    ctx.aumid = *aumid;
+    ctx.aumid = aumid;
     EnumWindows(FindAppWindow, (LPARAM)&ctx);
     if (ctx.found) {
-        if (IsIconic(ctx.found)) ShowWindowAsync(ctx.found, SW_RESTORE);
-        SetForegroundWindow(ctx.found);
+        if (ctx.found == req->foreground && !IsIconic(ctx.found)) {
+            ShowWindowAsync(ctx.found, SW_MINIMIZE);  // already in front: toggle, like a taskbar button
+        } else {
+            if (IsIconic(ctx.found)) ShowWindowAsync(ctx.found, SW_RESTORE);
+            SetForegroundWindow(ctx.found);
+        }
     } else {
-        std::wstring target = L"shell:AppsFolder\\" + *aumid;
+        std::wstring target = L"shell:AppsFolder\\" + aumid;
         ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
-    DebugLog("activate %ls window=%p %lums", aumid->c_str(), (void*)ctx.found, GetTickCount() - start);
+    DebugLog("activate %ls window=%p %lums", aumid.c_str(), (void*)ctx.found, GetTickCount() - start);
     CoUninitialize();
     return 0;
 }
 
-void ActivateSource() {
+void ActivateSource(HWND foreground = nullptr) {
     if (g_media.aumid.empty()) return;
-    HANDLE t = CreateThread(nullptr, 0, ActivateThread, new std::wstring(g_media.aumid), 0, nullptr);
+    HANDLE t = CreateThread(nullptr, 0, ActivateThread, new ActivateRequest{g_media.aumid, foreground}, 0, nullptr);
     if (t) CloseHandle(t);
 }
 
@@ -1174,6 +1185,7 @@ LRESULT CALLBACK StripProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetHover(HitNone);
         return 0;
     case WM_LBUTTONDOWN:
+        g_foregroundAtPress = GetForegroundWindow();
         g_pressed = HitTest({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         if (g_pressed != HitNone) SetCapture(h);
         g_dirty = true;
@@ -1188,7 +1200,7 @@ LRESULT CALLBACK StripProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (now == HitPrev && g_media.canPrev) SendCommand(CmdPrev);
             else if (now == HitToggle && g_media.canToggle) SendCommand(CmdToggle);
             else if (now == HitNext && g_media.canNext) SendCommand(CmdNext);
-            else if (now == HitInfo) ActivateSource();
+            else if (now == HitInfo) ActivateSource(g_foregroundAtPress);
         }
         Reposition();
         return 0;
