@@ -27,10 +27,10 @@ if not exist build mkdir build
 
 if exist build\TaskbarPlayer.exe del build\TaskbarPlayer.exe || exit /b 1
 windres -i res\app.rc -o build\app.o --include-dir=res --include-dir=build || exit /b 1
-g++ -std=c++17 -O2 -Wall -municode -mwindows -static -static-libgcc -static-libstdc++ -Ibuild ^
-  src\main.cpp src\update.cpp build\app.o -o build\TaskbarPlayer.exe ^
+g++ -std=c++17 -O2 -Wall %EXTRA% -municode -mwindows -static -static-libgcc -static-libstdc++ -Ibuild ^
+  src\main.cpp src\update.cpp src\spotify.cpp build\app.o -o build\TaskbarPlayer.exe ^
   -lgdiplus -lruntimeobject -lshcore -lcomctl32 -lshell32 -lole32 -loleaut32 -luuid ^
-  -lwinhttp -lbcrypt -luser32 -lgdi32 -ladvapi32 2>&1 | findstr /v /c:"multiple non-default manifests"
+  -lwinhttp -lbcrypt -lcrypt32 -lws2_32 -luser32 -lgdi32 -ladvapi32 2>&1 | findstr /v /c:"multiple non-default manifests"
 if not exist build\TaskbarPlayer.exe exit /b 1
 strip build\TaskbarPlayer.exe
 echo Built build\TaskbarPlayer.exe %VER%

@@ -1,0 +1,9 @@
+#pragma once
+#define IDD_SPOTIFY 100
+#define IDC_STEP1 1001
+#define IDC_DASHBOARD 1002
+#define IDC_STEP2 1003
+#define IDC_REDIRECT 1004
+#define IDC_COPY 1005
+#define IDC_STEP3 1006
+#define IDC_CLIENTID 1007

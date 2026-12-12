@@ -41,6 +41,7 @@ using std::min;
 #include <uiautomation.h>
 #include <winstring.h>
 
+#include "spotify.h"
 #include "update.h"
 
 #include <cstdarg>
@@ -281,6 +282,7 @@ bool SameObject(IUnknown* a, IUnknown* b) {
 
 constexpr UINT WM_APP_MEDIA = WM_APP + 1;   // media thread published a new state
 constexpr UINT WM_APP_LAYOUT = WM_APP + 2;  // layout thread measured a different taskbar layout
+constexpr UINT WM_APP_LIKE = WM_APP + 3;    // Spotify: linked / liked state changed
 constexpr UINT_PTR kTimerCheck = 1;
 constexpr wchar_t kStripClass[] = L"TaskbarPlayerStrip";
 constexpr wchar_t kHostClass[] = L"TaskbarPlayerHost";
@@ -685,13 +687,13 @@ Span CurrentSpan() {
 // ---------------------------------------------------------------------------------------------------
 // UI: layout, painting, input
 
-enum Hit { HitNone, HitInfo, HitPrev, HitToggle, HitNext };
+enum Hit { HitNone, HitInfo, HitLike, HitPrev, HitToggle, HitNext };
 
 struct Layout {
     bool ok = false;
     bool idle = false;
     int dpi = 96, W = 0, H = 0;
-    RECT art{}, text{}, prev{}, toggle{}, next{};
+    RECT art{}, text{}, like{}, prev{}, toggle{}, next{};  // like is empty when there is no such button
 };
 
 MediaState g_media;  // UI thread copy
@@ -712,7 +714,7 @@ bool ReadLightTheme() {
     return v != 0;
 }
 
-Layout ComputeLayout(int dpi, int H, int avail, bool idle) {
+Layout ComputeLayout(int dpi, int H, int avail, bool idle, bool like) {
     Layout L;
     L.dpi = dpi;
     L.H = H;
@@ -725,7 +727,7 @@ Layout ComputeLayout(int dpi, int H, int avail, bool idle) {
         L.ok = avail >= L.W;
         return L;
     }
-    int fixed = pad + art + S(10) + S(6) + 3 * btn + pad;
+    int fixed = pad + art + S(10) + S(6) + (like ? 4 : 3) * btn + pad;
     int textW = std::min(S(190), avail - fixed);
     if (textW < S(56)) textW = 0;  // too tight for text: art and buttons only
     int x = pad;
@@ -734,6 +736,10 @@ Layout ComputeLayout(int dpi, int H, int avail, bool idle) {
     L.text = {x, 0, x + textW, H};
     x += textW + (textW ? S(6) : 0);
     int by = (H - btnH) / 2;
+    if (like) {
+        L.like = {x, by, x + btn, by + btnH};
+        x += btn;
+    }
     L.prev = {x, by, x + btn, by + btnH};
     L.toggle = {x + btn, by, x + 2 * btn, by + btnH};
     L.next = {x + 2 * btn, by, x + 3 * btn, by + btnH};
@@ -821,6 +827,8 @@ void PaintStrip() {
             info.left -= Sc(2, L.dpi);
             info.right = L.text.right > L.text.left ? L.text.right : L.art.right + Sc(2, L.dpi);
             highlight(HitInfo, info);
+            bool canLike = L.like.right > L.like.left;
+            if (canLike) highlight(HitLike, L.like);
             highlight(HitPrev, L.prev);
             highlight(HitToggle, L.toggle);
             highlight(HitNext, L.next);
@@ -857,6 +865,13 @@ void PaintStrip() {
                 if (!artist.empty()) g.DrawString(artist.c_str(), (int)artist.size(), &artistFont, arr, &sf, &abr);
             }
 
+            if (canLike) {  // Spotify's own look: circled plus, then a green tick
+                spotify::Like like = spotify::Current();
+                if (like == spotify::Like::Yes)
+                    DrawGlyph(g, 0xEC61, L.like, S(16), g_light ? Gdiplus::Color(255, 0x14, 0x8A, 0x3C) : Gdiplus::Color(255, 0x1E, 0xD7, 0x60));
+                else
+                    DrawGlyph(g, 0xECC8, L.like, S(16), ink(like == spotify::Like::No ? 255 : 90));
+            }
             bool playing = g_media.status == 4;
             DrawGlyph(g, 0xE892, L.prev, S(13), ink(g_media.canPrev ? 255 : 90));
             DrawGlyph(g, playing ? 0xE769 : 0xE768, L.toggle, S(16), ink(g_media.canToggle ? 255 : 90));
@@ -940,13 +955,14 @@ void Reposition() {
     if (widgetsLeft && s.widgets.left < x + S(40)) x = s.widgets.right + S(4);
     int limit = s.firstLeft - S(8);
     bool idle = !g_media.has;
-    Layout L = ComputeLayout(dpi, H, limit - x, idle);
+    bool like = !idle && spotify::Connected() && spotify::IsSpotify(g_media.aumid);
+    Layout L = ComputeLayout(dpi, H, limit - x, idle, like);
     if (!L.ok && s.hasTasks) {
         // Left-aligned taskbar (or very full): take the space after the task buttons instead.
         x = s.tasksRight + S(8);
         limit = s.hasClock ? s.clockLeft - S(8) : br.right;
         if (s.hasWidgets && s.widgets.left >= x) limit = std::min(limit, (int)s.widgets.left - S(4));
-        L = ComputeLayout(dpi, H, limit - x, idle);
+        L = ComputeLayout(dpi, H, limit - x, idle, like);
     }
     if (!L.ok) {
         HideStrip();
@@ -971,6 +987,7 @@ void Reposition() {
 Hit HitTest(POINT pt) {
     const Layout& L = g_layout;
     if (L.idle) return HitNone;
+    if (PtInRect(&L.like, pt)) return HitLike;
     if (PtInRect(&L.prev, pt)) return HitPrev;
     if (PtInRect(&L.toggle, pt)) return HitToggle;
     if (PtInRect(&L.next, pt)) return HitNext;
@@ -1118,7 +1135,7 @@ void SetAutostart(bool on) {
 }
 
 void ShowMenu() {
-    enum { IdAutostart = 1, IdOpen, IdAutoUpdate, IdCheckUpdate, IdExit };
+    enum { IdAutostart = 1, IdOpen, IdAutoUpdate, IdCheckUpdate, IdSpotify, IdExit };
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"TaskbarPlayer " APP_VERSION_W);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -1129,6 +1146,11 @@ void ShowMenu() {
     AppendMenuW(m, MF_STRING | (update::AutoEnabled() ? MF_CHECKED : 0), IdAutoUpdate,
                 g_portuguese ? L"Atualizações automáticas" : L"Automatic updates");
     AppendMenuW(m, MF_STRING, IdCheckUpdate, g_portuguese ? L"Procurar atualizações agora" : L"Check for updates now");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    bool linked = spotify::Connected();
+    AppendMenuW(m, MF_STRING, IdSpotify,
+                linked ? (g_portuguese ? L"Desligar do Spotify" : L"Unlink Spotify")
+                       : (g_portuguese ? L"Ligar ao Spotify (botão de favoritos)…" : L"Link Spotify (like button)…"));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IdExit, g_portuguese ? L"Sair" : L"Exit");
     POINT pt;
@@ -1141,6 +1163,7 @@ void ShowMenu() {
     else if (cmd == IdOpen) ActivateSource();
     else if (cmd == IdAutoUpdate) update::SetAutoEnabled(!update::AutoEnabled());
     else if (cmd == IdCheckUpdate) update::CheckNow();
+    else if (cmd == IdSpotify) linked ? spotify::Disconnect() : spotify::ShowConnectDialog();
     else if (cmd == IdExit) PostMessageW(g_host, WM_CLOSE, 0, 0);
 }
 
@@ -1175,6 +1198,7 @@ LRESULT CALLBACK StripProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (!g_tracking) {
             TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, h, 0};
             g_tracking = TrackMouseEvent(&t) != FALSE;
+            spotify::Recheck();
         }
         SetHover(HitTest({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}));
         return 0;
@@ -1197,7 +1221,8 @@ LRESULT CALLBACK StripProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (GetCapture() == h) ReleaseCapture();
         g_dirty = true;
         if (was != HitNone && was == now) {
-            if (now == HitPrev && g_media.canPrev) SendCommand(CmdPrev);
+            if (now == HitLike) spotify::Toggle();
+            else if (now == HitPrev && g_media.canPrev) SendCommand(CmdPrev);
             else if (now == HitToggle && g_media.canToggle) SendCommand(CmdToggle);
             else if (now == HitNext && g_media.canNext) SendCommand(CmdNext);
             else if (now == HitInfo) ActivateSource(g_foregroundAtPress);
@@ -1239,6 +1264,11 @@ LRESULT CALLBACK HostProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g_media = g_published;
         g_dirty = true;
     }
+        spotify::SetTrack(g_media.has && spotify::IsSpotify(g_media.aumid), g_media.title, g_media.artist);
+        Reposition();
+        return 0;
+    case WM_APP_LIKE:
+        g_dirty = true;
         Reposition();
         return 0;
     case WM_APP_LAYOUT:
@@ -1313,6 +1343,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     ChangeWindowMessageFilterEx(g_host, g_taskbarCreatedMsg, MSGFLT_ALLOW, nullptr);
     g_light = ReadLightTheme();
 
+    spotify::Start(g_host, WM_APP_LIKE, g_portuguese);
     g_mediaWake = CreateEventW(nullptr, FALSE, TRUE, nullptr);  // signalled: first refresh right away
     g_layoutWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     CloseHandle(CreateThread(nullptr, 0, MediaThread, nullptr, 0, nullptr));
