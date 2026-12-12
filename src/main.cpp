@@ -1085,6 +1085,31 @@ struct ActivateRequest {
 };
 HWND g_foregroundAtPress;
 
+// The app window last in front. A real click on the taskbar can make the taskbar itself the foreground window
+// before the strip sees the button go down, so GetForegroundWindow() alone cannot tell what the user had in front.
+std::atomic<HWND> g_lastApp{nullptr};
+
+bool IsShellOrSelf(HWND w) {
+    if (!w) return true;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (pid == GetCurrentProcessId()) return true;
+    wchar_t cls[64] = L"";
+    GetClassNameW(w, cls, 64);
+    return !wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd");
+}
+
+void CALLBACK OnForeground(HWINEVENTHOOK, DWORD, HWND w, LONG object, LONG, DWORD, DWORD) {
+    if (object == OBJID_WINDOW && !IsShellOrSelf(w)) g_lastApp = w;
+}
+
+HWND AppInFront() {
+    HWND w = GetForegroundWindow();
+    HWND app = IsShellOrSelf(w) ? g_lastApp.load() : w;
+    DebugLog("press: foreground=%p app=%p", (void*)w, (void*)app);
+    return app;
+}
+
 DWORD WINAPI ActivateThread(LPVOID p) {
     std::unique_ptr<ActivateRequest> req((ActivateRequest*)p);
     const std::wstring& aumid = req->aumid;
@@ -1099,12 +1124,14 @@ DWORD WINAPI ActivateThread(LPVOID p) {
         } else {
             if (IsIconic(ctx.found)) ShowWindowAsync(ctx.found, SW_RESTORE);
             SetForegroundWindow(ctx.found);
+            g_lastApp = ctx.found;
         }
     } else {
         std::wstring target = L"shell:AppsFolder\\" + aumid;
         ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
-    DebugLog("activate %ls window=%p %lums", aumid.c_str(), (void*)ctx.found, GetTickCount() - start);
+    DebugLog("activate %ls window=%p front=%p %lums", aumid.c_str(), (void*)ctx.found, (void*)req->foreground,
+             GetTickCount() - start);
     CoUninitialize();
     return 0;
 }
@@ -1219,7 +1246,7 @@ LRESULT CALLBACK StripProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetHover(HitNone);
         return 0;
     case WM_LBUTTONDOWN:
-        g_foregroundAtPress = GetForegroundWindow();
+        g_foregroundAtPress = AppInFront();
         g_pressed = HitTest({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         if (g_pressed != HitNone) SetCapture(h);
         g_dirty = true;
@@ -1361,6 +1388,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     // Cheap safety pass (z-order, taskbar moved/resized, explorer restart missed).
     SetTimer(g_host, kTimerCheck, 2000, nullptr);
     update::Start(g_host, g_portuguese);
+    HWND front = GetForegroundWindow();
+    if (!IsShellOrSelf(front)) g_lastApp = front;
+    SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForeground, 0, 0, WINEVENT_OUTOFCONTEXT);
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
