@@ -8,7 +8,7 @@ A tiny media player that lives **inside the Windows 11 taskbar**, on its free le
   browsers, VLC, Media Player…): album art, title and artist.
 - **Previous / play-pause / next** buttons.
 - **Like button for Spotify** (optional): adds the track to your Liked Songs, or removes it. See below.
-- **Scroll wheel** over it changes the system volume.
+- **Scroll wheel** over it changes the volume of the app that is playing, not the whole PC's.
 - **Click the title or the art** to bring the source app to the front; click again to minimize it.
 - **Right-click** for *Start with Windows*, *Automatic updates*, *Check for updates now* and *Exit*.
 - **Updates itself**: every few hours it checks this repository's latest release and, when it is newer,

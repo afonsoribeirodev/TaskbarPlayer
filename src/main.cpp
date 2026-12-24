@@ -44,6 +44,7 @@ using std::min;
 
 #include "spotify.h"
 #include "update.h"
+#include "volume.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -284,7 +285,9 @@ bool SameObject(IUnknown* a, IUnknown* b) {
 constexpr UINT WM_APP_MEDIA = WM_APP + 1;   // media thread published a new state
 constexpr UINT WM_APP_LAYOUT = WM_APP + 2;  // layout thread measured a different taskbar layout
 constexpr UINT WM_APP_LIKE = WM_APP + 3;    // Spotify: linked / liked state changed
+constexpr UINT WM_APP_VOLUME = WM_APP + 4;  // the app's volume was changed: wParam = percent
 constexpr UINT_PTR kTimerCheck = 1;
+constexpr UINT_PTR kTimerVolume = 2;  // hides the volume shown after scrolling
 constexpr wchar_t kStripClass[] = L"TaskbarPlayerStrip";
 constexpr wchar_t kHostClass[] = L"TaskbarPlayerHost";
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -314,6 +317,7 @@ MediaState g_published;  // guarded by g_mediaLock
 HANDLE g_mediaWake;
 enum Command { CmdNone, CmdPrev, CmdToggle, CmdNext };
 std::atomic<int> g_command{CmdNone};
+int g_volumeShown = -1;  // percent, shown in place of the artist right after scrolling; -1 = not shown
 
 // ---------------------------------------------------------------------------------------------------
 // Media thread
@@ -870,6 +874,7 @@ void PaintStrip() {
                 Gdiplus::SolidBrush tb(ink(255)), abr(ink(g_light ? 160 : 175));
                 std::wstring title = g_media.title.empty() ? g_media.artist : g_media.title;
                 std::wstring artist = g_media.title.empty() ? L"" : g_media.artist;
+                if (g_volumeShown >= 0) artist = L"Volume " + std::to_wstring(g_volumeShown) + L" %";
                 if (artist.empty()) tr.Y = mid - lineH / 2;
                 g.DrawString(title.c_str(), (int)title.size(), &titleFont, tr, &sf, &tb);
                 if (!artist.empty()) g.DrawString(artist.c_str(), (int)artist.size(), &artistFont, arr, &sf, &abr);
@@ -1079,6 +1084,13 @@ BOOL CALLBACK FindAppWindow(HWND w, LPARAM lp) {
     return TRUE;
 }
 
+HWND FindWindowOfApp(const std::wstring& aumid) {
+    FindCtx ctx;
+    ctx.aumid = aumid;
+    EnumWindows(FindAppWindow, (LPARAM)&ctx);
+    return ctx.found;
+}
+
 struct ActivateRequest {
     std::wstring aumid;
     HWND foreground;  // window in front when the mouse went down
@@ -1204,22 +1216,6 @@ void ShowMenu() {
     else if (cmd == IdExit) PostMessageW(g_host, WM_CLOSE, 0, 0);
 }
 
-void SendVolumeSteps(int steps) {
-    WORD vk = steps > 0 ? VK_VOLUME_UP : VK_VOLUME_DOWN;
-    int n = std::min(std::abs(steps), 10);
-    std::vector<INPUT> in;
-    for (int i = 0; i < n; i++) {
-        INPUT d{};
-        d.type = INPUT_KEYBOARD;
-        d.ki.wVk = vk;
-        INPUT u = d;
-        u.ki.dwFlags = KEYEVENTF_KEYUP;
-        in.push_back(d);
-        in.push_back(u);
-    }
-    if (!in.empty()) SendInput((UINT)in.size(), in.data(), sizeof(INPUT));
-}
-
 void SetHover(Hit h) {
     if (h == g_hover) return;
     g_hover = h;
@@ -1275,7 +1271,7 @@ LRESULT CALLBACK StripProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         acc += GET_WHEEL_DELTA_WPARAM(wp);
         int steps = acc / WHEEL_DELTA;
         acc -= steps * WHEEL_DELTA;
-        if (steps) SendVolumeSteps(steps);
+        if (steps && g_media.has) volume::Step(g_media.aumid, steps);
         return 0;
     }
     case WM_DESTROY:
@@ -1304,6 +1300,12 @@ LRESULT CALLBACK HostProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         spotify::SetTrack(g_media.has && spotify::IsSpotify(g_media.aumid), g_media.title, g_media.artist);
         Reposition();
         return 0;
+    case WM_APP_VOLUME:
+        g_volumeShown = (int)wp;
+        SetTimer(h, kTimerVolume, 1500, nullptr);
+        g_dirty = true;
+        Reposition();
+        return 0;
     case WM_APP_LIKE:
         g_dirty = true;
         Reposition();
@@ -1313,6 +1315,12 @@ LRESULT CALLBACK HostProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER:
         if (wp == kTimerCheck) Reposition();
+        if (wp == kTimerVolume) {
+            KillTimer(h, kTimerVolume);
+            g_volumeShown = -1;
+            g_dirty = true;
+            Reposition();
+        }
         return 0;
     case WM_SETTINGCHANGE:
         if (lp && wcscmp((const wchar_t*)lp, L"ImmersiveColorSet") == 0) {
@@ -1380,6 +1388,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     ChangeWindowMessageFilterEx(g_host, g_taskbarCreatedMsg, MSGFLT_ALLOW, nullptr);
     g_light = ReadLightTheme();
 
+    volume::Start(g_host, WM_APP_VOLUME);
     spotify::Start(g_host, WM_APP_LIKE, g_portuguese);
     g_mediaWake = CreateEventW(nullptr, FALSE, TRUE, nullptr);  // signalled: first refresh right away
     g_layoutWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
